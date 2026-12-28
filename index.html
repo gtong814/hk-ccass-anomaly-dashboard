@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HK CCASS 異動評分 Dashboard</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --card: #111827;
+      --border: #1f2937;
+      --text: #e5e7eb;
+      --muted: #9ca3af;
+      --up: #10b981;     /* 港股習慣：綠升 */
+      --down: #ef4444;   /* 港股習慣：紅跌 */
+      --warn: #f59e0b;
+      --orange: #f97316;
+      --accent: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans TC", sans-serif;
+      background: var(--bg); color: var(--text); padding: 20px;
+    }
+    .container { max-width: 1180px; margin: 0 auto; }
+    header {
+      display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap;
+      gap: 12px; margin-bottom: 18px; border-bottom: 1px solid var(--border); padding-bottom: 12px;
+    }
+    h1 { margin: 0; font-size: 22px; }
+    .meta { color: var(--muted); font-size: 13px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 18px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px;
+    }
+    .card .label { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+    .card .val { font-size: 22px; font-weight: 700; }
+    table {
+      width: 100%; border-collapse: collapse; background: var(--card);
+      border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
+    }
+    th, td { padding: 10px 12px; text-align: right; border-bottom: 1px solid var(--border); font-size: 13px; }
+    th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+    th { color: var(--muted); font-weight: 600; background: #0f172a; }
+    tr:hover { background: #1e293b66; }
+    .up { color: var(--up); font-weight: 600; }
+    .down { color: var(--down); font-weight: 600; }
+    .badge {
+      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 700;
+    }
+    .b-low { background: #334155; color: #cbd5e1; }
+    .b-mid { background: #78350f; color: #fde68a; }
+    .b-high { background: #7c2d12; color: #fdba74; }
+    .b-ext { background: #7f1d1d; color: #fca5a5; }
+    .note { margin-top: 12px; font-size: 12px; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>HK CCASS 異動評分 Dashboard</h1>
+      <div class="meta" id="updatedAt">載入中...</div>
+    </header>
+
+    <div class="grid">
+      <div class="card"><div class="label">監察股票數目</div><div class="val" id="statCount">-</div></div>
+      <div class="card"><div class="label">高度異動 (≥65 分)</div><div class="val" id="statHigh">-</div></div>
+      <div class="card"><div class="label">平均異動分</div><div class="val" id="statAvg">-</div></div>
+      <div class="card"><div class="label">最高分股份</div><div class="val" id="statTop">-</div></div>
+    </div>
+
+    <table>
+      <thead>
+        <tr>
+          <th>代號</th>
+          <th>名稱</th>
+          <th>收市價</th>
+          <th>漲跌幅</th>
+          <th>異動總分</th>
+          <th>CCASS (40%)</th>
+          <th>成交倍數 (25%)</th>
+          <th>波幅 Z (20%)</th>
+          <th>公告 (15%)</th>
+          <th>申報沽空提示</th>
+        </tr>
+      </thead>
+      <tbody id="tbody"></tbody>
+    </table>
+
+    <div class="note">
+      權重：CCASS 40% + 成交額相對 20 日中位數倍數 25% + 股價波動 Z-score 20% + 企業行動/公告 15%。申報沽空僅作獨立提示，不計入總分。
+    </div>
+  </div>
+
+  <script>
+    function badgeClass(score) {
+      if (score >= 80) return "b-ext";
+      if (score >= 65) return "b-high";
+      if (score >= 40) return "b-mid";
+      return "b-low";
+    }
+
+    async function load() {
+      const res = await fetch("./data/anomaly_scores.json?t=" + Date.now());
+      const data = await res.json();
+      document.getElementById("updatedAt").textContent = "更新時間：" + data.updated_at;
+
+      const stocks = data.stocks || [];
+      document.getElementById("statCount").textContent = stocks.length;
+      document.getElementById("statHigh").textContent = stocks.filter(s => s.total_score >= 65).length;
+      const avg = stocks.length ? (stocks.reduce((a, b) => a + b.total_score, 0) / stocks.length).toFixed(1) : "0.0";
+      document.getElementById("statAvg").textContent = avg;
+      document.getElementById("statTop").textContent = stocks.length ? `${stocks[0].code} (${stocks[0].total_score})` : "-";
+
+      const tbody = document.getElementById("tbody");
+      tbody.innerHTML = stocks.map(s => `
+        <tr>
+          <td><strong>${s.code}</strong></td>
+          <td>${s.name}</td>
+          <td>${s.close.toFixed(2)}</td>
+          <td class="${s.chg_pct >= 0 ? "up" : "down"}">${s.chg_pct >= 0 ? "+" : ""}${s.chg_pct.toFixed(2)}%</td>
+          <td><span class="badge ${badgeClass(s.total_score)}">${s.total_score.toFixed(1)}</span></td>
+          <td>${s.ccass_score.toFixed(1)}</td>
+          <td>${s.vol_ratio_20d.toFixed(2)}x (${s.vol_score.toFixed(0)})</td>
+          <td>${s.price_z.toFixed(2)}σ (${s.price_score.toFixed(0)})</td>
+          <td>${s.action_tag}</td>
+          <td>${s.short_selling_date ? `${s.short_selling_date} (${s.short_selling_ratio ?? "-"}%)` : "—"}</td>
+        </tr>
+      `).join("");
+    }
+
+    load().catch(err => {
+      document.getElementById("updatedAt").textContent = "載入失敗：" + err.message;
+    });
+  </script>
+</body>
+</html>
