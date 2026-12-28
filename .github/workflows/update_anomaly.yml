@@ -2,7 +2,6 @@ name: Update HK CCASS Anomaly Scores
 
 on:
   schedule:
-    # 香港時間每個交易日 17:45（UTC 09:45）自動執行
     - cron: '45 9 * * 1-5'
   workflow_dispatch:
 
@@ -15,8 +14,20 @@ jobs:
   build-and-update:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
+      - name: Checkout anomaly dashboard repo
         uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Checkout hk-ccass-dashboard data
+        uses: actions/checkout@v4
+        with:
+          repository: gtong814/hk-ccass-dashboard
+          token: ${{ secrets.GH_PAT || github.token }}
+          sparse-checkout: |
+            data
+          sparse-checkout-cone-mode: false
+          path: ccass_src
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -26,12 +37,16 @@ jobs:
       - name: Install dependencies
         run: |
           pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r repo/requirements.txt
 
       - name: Run anomaly scoring script
-        run: python scripts/update_anomaly.py
+        env:
+          CCASS_DATA_DIR: ccass_src/data
+          OUT_JSON: repo/data/anomaly_scores.json
+        run: python repo/scripts/update_anomaly.py
 
       - name: Commit and push updated JSON
+        working-directory: repo
         run: |
           git config --local user.name "github-actions[bot]"
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
@@ -39,6 +54,6 @@ jobs:
           if git diff --staged --quiet; then
             echo "No changes to commit."
           else
-            git commit -m "chore: update CCASS anomaly scores"
+            git commit -m "chore: sync CCASS CSVs and update anomaly scores"
             git push
           fi
