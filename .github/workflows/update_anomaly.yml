@@ -1,0 +1,44 @@
+name: Update HK CCASS Anomaly Scores
+
+on:
+  schedule:
+    # 香港時間每個交易日 17:45（UTC 09:45）自動執行
+    - cron: '45 9 * * 1-5'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  build-and-update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run anomaly scoring script
+        run: python scripts/update_anomaly.py
+
+      - name: Commit and push updated JSON
+        run: |
+          git config --local user.name "github-actions[bot]"
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git add data/anomaly_scores.json
+          if git diff --staged --quiet; then
+            echo "No changes to commit."
+          else
+            git commit -m "chore: update CCASS anomaly scores"
+            git push
+          fi
