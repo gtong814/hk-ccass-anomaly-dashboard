@@ -8,7 +8,6 @@ import yfinance as yf
 
 HK_TZ = pytz.timezone("Asia/Hong_Kong")
 
-# 監察名單（可隨時增減）
 WATCHLIST = [
     {"code": "02729", "name": "浙江凱樂士科技"},
     {"code": "00697", "name": "首程控股"},
@@ -46,7 +45,73 @@ def calc_scores(top5_delta_pp, max_broker_delta_pp, vol_ratio, z_price, action_s
         "action_score": round(s_action, 1),
     }
 
-def fetch_stock_metrics(code: str, name: str):
+def _pick_col(df: pd.DataFrame, candidates: list[str]):
+    lower_map = {c.lower().strip(): c for c in df.columns}
+    for cand in candidates:
+        if cand.lower() in lower_map:
+            return lower_map[cand.lower()]
+    return None
+
+def load_ccass_csv_metrics(ccass_dir: str, code: str) -> tuple[float, float, str | None]:
+    """
+    讀取 <5位>_ccass.csv，回傳 (top5_delta_pp, max_broker_delta_pp, latest_ccass_date)
+    """
+    csv_path = os.path.join(ccass_dir, f"{int(code):05d}_ccass.csv")
+    if not os.path.exists(csv_path):
+        return 0.0, 0.0, None
+
+    try:
+        df = pd.read_csv(csv_path)
+        if df.empty:
+            return 0.0, 0.0, None
+
+        date_col = _pick_col(df, ["date", "trade_date", "as_of_date", "日期"])
+        broker_col = _pick_col(df, ["participant_id", "broker_id", "participant", "broker", "name", "參與者"])
+        shares_col = _pick_col(df, ["shareholding", "shares", "holdings", "qty", "持股"])
+        pct_col = _pick_col(df, ["pct", "percent", "share_pct", "ratio", "百分比"])
+
+        if date_col is None or broker_col is None:
+            return 0.0, 0.0, None
+
+        df[date_col] = pd.to_datetime(df[date_col], errors="coerce")
+        df = df.dropna(subset=[date_col]).sort_values(date_col)
+        dates = sorted(df[date_col].unique())
+        if len(dates) < 2:
+            return 0.0, 0.0, dates[-1].strftime("%Y-%m-%d") if dates else None
+
+        latest_d = dates[-1]
+        prev_d = dates[-6] if len(dates) >= 6 else dates[0]
+
+        def snap_pct(d):
+            sub = df[df[date_col] == d].copy()
+            if pct_col is not None:
+                vals = pd.to_numeric(sub[pct_col], errors="coerce").fillna(0.0)
+                sub["_pct"] = vals
+            elif shares_col is not None:
+                vals = pd.to_numeric(sub[shares_col], errors="coerce").fillna(0.0)
+                total = vals.sum()
+                sub["_pct"] = (vals / total * 100.0) if total > 0 else 0.0
+            else:
+                return pd.Series(dtype=float), 0.0
+
+            grouped = sub.groupby(broker_col)["_pct"].sum()
+            top5 = grouped.sort_values(ascending=False).head(5).sum()
+            return grouped, float(top5)
+
+        g_now, top5_now = snap_pct(latest_d)
+        g_prev, top5_prev = snap_pct(prev_d)
+        if g_now.empty or g_prev.empty:
+            return 0.0, 0.0, latest_d.strftime("%Y-%m-%d")
+
+        top5_delta_pp = top5_now - top5_prev
+        aligned = pd.DataFrame({"now": g_now, "prev": g_prev}).fillna(0.0)
+        max_broker_delta_pp = float((aligned["now"] - aligned["prev"]).abs().max())
+        return round(top5_delta_pp, 2), round(max_broker_delta_pp, 2), latest_d.strftime("%Y-%m-%d")
+    except Exception as e:
+        print(f"[CCASS_WARN] {code}: {e}")
+        return 0.0, 0.0, None
+
+def fetch_stock_metrics(code: str, name: str, ccass_dir: str):
     yf_ticker = f"{int(code):04d}.HK"
     df = yf.download(yf_ticker, period="3mo", interval="1d", progress=False, auto_adjust=False)
 
@@ -74,14 +139,9 @@ def fetch_stock_metrics(code: str, name: str):
     std_ret_20 = float(rets.iloc[-21:-1].std())
     z_price = (abs(ret_today) / std_ret_20) if std_ret_20 > 1e-6 else 0.0
 
-    # CCASS / 企業行動 / 申報沽空預設欄位（可對接你現有 CCASS CSV/JSON）
-    top5_delta_pp = 0.0
-    max_broker_delta_pp = 0.0
+    top5_delta_pp, max_broker_delta_pp, ccass_date = load_ccass_csv_metrics(ccass_dir, code)
     action_score = 0.0
     action_tag = "無重大公告"
-    short_date = None
-    short_ratio = None
-
     scores = calc_scores(top5_delta_pp, max_broker_delta_pp, vol_ratio, z_price, action_score)
 
     return {
@@ -92,21 +152,25 @@ def fetch_stock_metrics(code: str, name: str):
         "turnover_hkd_m": round(turnover_today / 1e6, 2),
         "vol_ratio_20d": round(vol_ratio, 2),
         "price_z": round(z_price, 2),
-        "top5_delta_pp": round(top5_delta_pp, 2),
-        "max_broker_delta_pp": round(max_broker_delta_pp, 2),
+        "top5_delta_pp": top5_delta_pp,
+        "max_broker_delta_pp": max_broker_delta_pp,
+        "ccass_date": ccass_date,
         "action_tag": action_tag,
-        "short_selling_date": short_date,
-        "short_selling_ratio": short_ratio,
+        "short_selling_date": None,
+        "short_selling_ratio": None,
         "trade_date": close.index[-1].strftime("%Y-%m-%d"),
         **scores,
     }
 
 def main():
-    os.makedirs("data", exist_ok=True)
+    ccass_dir = os.environ.get("CCASS_DATA_DIR", "data")
+    out_json = os.environ.get("OUT_JSON", "data/anomaly_scores.json")
+    os.makedirs(os.path.dirname(out_json) or ".", exist_ok=True)
+
     items = []
     for row in WATCHLIST:
         try:
-            res = fetch_stock_metrics(row["code"], row["name"])
+            res = fetch_stock_metrics(row["code"], row["name"], ccass_dir)
             if res:
                 items.append(res)
             else:
@@ -118,14 +182,15 @@ def main():
 
     payload = {
         "updated_at": datetime.now(HK_TZ).strftime("%Y-%m-%d %H:%M:%S HKT"),
+        "ccass_source": "gtong814/hk-ccass-dashboard/data/*_ccass.csv",
         "weights": {"ccass": 0.40, "vol": 0.25, "price": 0.20, "action": 0.15},
         "count": len(items),
         "stocks": items,
     }
 
-    with open("data/anomaly_scores.json", "w", encoding="utf-8") as f:
+    with open(out_json, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
-    print(f"Saved {len(items)} stocks to data/anomaly_scores.json")
+    print(f"Saved {len(items)} stocks to {out_json}")
 
 if __name__ == "__main__":
     main()
