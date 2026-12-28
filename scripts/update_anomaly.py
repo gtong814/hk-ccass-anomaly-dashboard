@@ -1,3 +1,4 @@
+import glob
 import json
 import os
 from datetime import datetime
@@ -19,6 +20,22 @@ WATCHLIST = [
     {"code": "09880", "name": "優必選"},
     {"code": "02276", "name": "康耐特光學"},
 ]
+
+NAME_MAP = {item["code"]: item["name"] for item in WATCHLIST}
+NAME_MAP.update({
+    "00001": "長和",
+    "00002": "中電控股",
+    "00003": "香港中華煤氣",
+    "00005": "匯豐控股",
+    "00006": "電能實業",
+    "00011": "恒生銀行",
+    "00012": "恒基地產",
+    "00016": "新鴻基地產",
+    "00027": "銀河娛樂",
+    "02318": "中國平安",
+    "02800": "盈富基金",
+    "06693": "06693",
+})
 
 HIGH_IMPACT_KW = ("供股", "配售", "合股", "拆股", "停牌", "復牌", "盈喜", "盈利警告", "收購", "出售")
 MID_IMPACT_KW = ("回購", "增持", "減持", "派息", "股權激勵")
@@ -77,6 +94,21 @@ def load_optional_json(path: str) -> dict:
         except Exception as e:
             print(f"[JSON_WARN] {path}: {e}")
     return {}
+
+def load_targets_from_ccass_dir(ccass_dir: str, max_stocks: int = 0) -> list[dict]:
+    pattern = os.path.join(ccass_dir, "*_ccass.csv")
+    paths = sorted(glob.glob(pattern))
+    targets = []
+    for path in paths:
+        fname = os.path.basename(path)
+        raw_code = fname.replace("_ccass.csv", "").strip()
+        if not raw_code.isdigit():
+            continue
+        code = raw_code.zfill(5)
+        targets.append({"code": code, "name": NAME_MAP.get(code, code)})
+        if max_stocks > 0 and len(targets) >= max_stocks:
+            break
+    return targets
 
 def load_ccass_csv_metrics(ccass_dir: str, code: str) -> tuple[float, float, str | None]:
     csv_path = os.path.join(ccass_dir, f"{int(code):05d}_ccass.csv")
@@ -195,14 +227,20 @@ def fetch_stock_metrics(code: str, name: str, ccass_dir: str, ann_map: dict, sho
 def main():
     ccass_dir = os.environ.get("CCASS_DATA_DIR", "data")
     out_json = os.environ.get("OUT_JSON", "data/anomaly_scores.json")
+    max_stocks = int(os.environ.get("MAX_STOCKS", "0") or "0")
     base_dir = os.path.dirname(out_json) or "."
     os.makedirs(base_dir, exist_ok=True)
 
     ann_map = load_optional_json(os.path.join(base_dir, "announcements.json"))
     short_map = load_optional_json(os.path.join(base_dir, "short_selling.json"))
 
+    targets = load_targets_from_ccass_dir(ccass_dir, max_stocks=max_stocks)
+    if not targets:
+        print("[INFO] No *_ccass.csv found, falling back to WATCHLIST.")
+        targets = WATCHLIST
+
     items = []
-    for row in WATCHLIST:
+    for row in targets:
         try:
             res = fetch_stock_metrics(row["code"], row["name"], ccass_dir, ann_map, short_map)
             if res:
