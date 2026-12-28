@@ -20,19 +20,35 @@ WATCHLIST = [
     {"code": "02276", "name": "康耐特光學"},
 ]
 
+HIGH_IMPACT_KW = ("供股", "配售", "合股", "拆股", "停牌", "復牌", "盈喜", "盈利警告", "收購", "出售")
+MID_IMPACT_KW = ("回購", "增持", "減持", "派息", "股權激勵")
+
 def clip_score(val: float, low: float = 0.0, high: float = 100.0) -> float:
     return float(np.clip(val, low, high))
 
-def calc_scores(top5_delta_pp, max_broker_delta_pp, vol_ratio, z_price, action_score):
+def score_volume_ratio(vol_ratio: float) -> float:
+    """修正後成交倍數計分：低量不再推高總分，僅極端縮量 (<0.35x) 給上限 25 分提示。"""
+    if vol_ratio >= 1.0:
+        return clip_score((vol_ratio - 1.0) / 2.0 * 100.0)  # 3.0x = 100
+    if vol_ratio < 0.35:
+        return clip_score((0.35 - vol_ratio) / 0.35 * 25.0, 0.0, 25.0)
+    return 0.0
+
+def score_announcement(tag: str | None) -> float:
+    if not tag:
+        return 0.0
+    if any(k in tag for k in HIGH_IMPACT_KW):
+        return 90.0
+    if any(k in tag for k in MID_IMPACT_KW):
+        return 55.0
+    return 0.0
+
+def calc_scores(top5_delta_pp: float, max_broker_delta_pp: float, vol_ratio: float, z_price: float, action_score: float) -> dict:
     s_top5 = clip_score(abs(top5_delta_pp) / 3.0 * 100.0)
     s_broker = clip_score(abs(max_broker_delta_pp) / 2.0 * 100.0)
     s_ccass = 0.5 * s_top5 + 0.5 * s_broker
 
-    if vol_ratio >= 1.0:
-        s_vol = clip_score((vol_ratio - 1.0) / 2.0 * 100.0)
-    else:
-        s_vol = clip_score((0.6 - vol_ratio) / 0.4 * 60.0)
-
+    s_vol = score_volume_ratio(vol_ratio)
     s_price = clip_score(z_price / 3.0 * 100.0)
     s_action = clip_score(action_score)
 
@@ -52,10 +68,17 @@ def _pick_col(df: pd.DataFrame, candidates: list[str]):
             return lower_map[cand.lower()]
     return None
 
+def load_optional_json(path: str) -> dict:
+    if path and os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, dict) else {}
+        except Exception as e:
+            print(f"[JSON_WARN] {path}: {e}")
+    return {}
+
 def load_ccass_csv_metrics(ccass_dir: str, code: str) -> tuple[float, float, str | None]:
-    """
-    讀取 <5位>_ccass.csv，回傳 (top5_delta_pp, max_broker_delta_pp, latest_ccass_date)
-    """
     csv_path = os.path.join(ccass_dir, f"{int(code):05d}_ccass.csv")
     if not os.path.exists(csv_path):
         return 0.0, 0.0, None
@@ -111,7 +134,7 @@ def load_ccass_csv_metrics(ccass_dir: str, code: str) -> tuple[float, float, str
         print(f"[CCASS_WARN] {code}: {e}")
         return 0.0, 0.0, None
 
-def fetch_stock_metrics(code: str, name: str, ccass_dir: str):
+def fetch_stock_metrics(code: str, name: str, ccass_dir: str, ann_map: dict, short_map: dict):
     yf_ticker = f"{int(code):04d}.HK"
     df = yf.download(yf_ticker, period="3mo", interval="1d", progress=False, auto_adjust=False)
 
@@ -140,8 +163,15 @@ def fetch_stock_metrics(code: str, name: str, ccass_dir: str):
     z_price = (abs(ret_today) / std_ret_20) if std_ret_20 > 1e-6 else 0.0
 
     top5_delta_pp, max_broker_delta_pp, ccass_date = load_ccass_csv_metrics(ccass_dir, code)
-    action_score = 0.0
-    action_tag = "無重大公告"
+
+    ann_entry = ann_map.get(code) or ann_map.get(f"{int(code):05d}") or {}
+    action_tag = ann_entry.get("tag") or "無重大公告"
+    action_score = float(ann_entry["score"]) if "score" in ann_entry else score_announcement(action_tag)
+
+    short_entry = short_map.get(code) or short_map.get(f"{int(code):05d}") or {}
+    short_date = short_entry.get("date")
+    short_ratio = short_entry.get("ratio")
+
     scores = calc_scores(top5_delta_pp, max_broker_delta_pp, vol_ratio, z_price, action_score)
 
     return {
@@ -156,8 +186,8 @@ def fetch_stock_metrics(code: str, name: str, ccass_dir: str):
         "max_broker_delta_pp": max_broker_delta_pp,
         "ccass_date": ccass_date,
         "action_tag": action_tag,
-        "short_selling_date": None,
-        "short_selling_ratio": None,
+        "short_selling_date": short_date,
+        "short_selling_ratio": short_ratio,
         "trade_date": close.index[-1].strftime("%Y-%m-%d"),
         **scores,
     }
@@ -165,12 +195,16 @@ def fetch_stock_metrics(code: str, name: str, ccass_dir: str):
 def main():
     ccass_dir = os.environ.get("CCASS_DATA_DIR", "data")
     out_json = os.environ.get("OUT_JSON", "data/anomaly_scores.json")
-    os.makedirs(os.path.dirname(out_json) or ".", exist_ok=True)
+    base_dir = os.path.dirname(out_json) or "."
+    os.makedirs(base_dir, exist_ok=True)
+
+    ann_map = load_optional_json(os.path.join(base_dir, "announcements.json"))
+    short_map = load_optional_json(os.path.join(base_dir, "short_selling.json"))
 
     items = []
     for row in WATCHLIST:
         try:
-            res = fetch_stock_metrics(row["code"], row["name"], ccass_dir)
+            res = fetch_stock_metrics(row["code"], row["name"], ccass_dir, ann_map, short_map)
             if res:
                 items.append(res)
             else:
